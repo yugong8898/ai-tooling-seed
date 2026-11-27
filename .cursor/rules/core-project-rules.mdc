@@ -5,9 +5,10 @@ alwaysApply: true
 # {{PROJECT_NAME}} 项目入口
 
 - 项目探测结果与启用策略：`.cursor/ai-tooling.json`
+- 规则逐文件索引：`.cursor/rules/README.md`
 - 技术栈与角色提示词：`.cursor/prompts/`
 - 项目知识：`.cursor/context/`
 - 可复用技能：`.cursor/skills/`
 - 代码片段：`.cursor/snippets/`
 
-`.cursor/` 是唯一人工维护源；`.codebuddy/`、`.qoder/` 与 `.md/prompts/` 为生成物，不直接编辑。
+`.cursor/` 是唯一人工维护源。`.codebuddy/`、`.qoder/`、`.trae/` 为生成物，不直接编辑；重复内容只在 `.codebuddy/` 落实体，其余端用软链指向它。只读 `AGENTS.md` 的工具（如 Codex）按上面的规则索引加载，不另设目录。

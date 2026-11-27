@@ -84,6 +84,37 @@ class CliTests(unittest.TestCase):
                 (project / ".qoder" / "rules" / "demo-project-rules.md").read_bytes(),
             )
 
+    def test_generate_ignores_finder_and_interpreter_noise_in_extras(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            write_json(
+                project / ".cursor" / "ai-tooling.json",
+                {
+                    "schemaVersion": 2,
+                    "projectName": "demo",
+                    "profile": "frontend",
+                    "enabledPolicies": [],
+                    "detected": {},
+                    "pendingQuestions": [],
+                },
+            )
+            (project / ".cursor" / "rules").mkdir(parents=True)
+            (project / ".cursor" / "rules" / "core-base.mdc").write_text(
+                "---\nalwaysApply: true\n---\n\n# Base\n", encoding="utf-8"
+            )
+            main(["generate", str(project)])
+            (project / ".codebuddy" / ".DS_Store").write_bytes(b"\x00")
+            cache = project / ".trae" / "rules" / "__pycache__"
+            cache.mkdir(parents=True, exist_ok=True)
+            (cache / "core-base.cpython-314.pyc").write_bytes(b"\x00")
+            output = io.StringIO()
+
+            with redirect_stdout(output):
+                status = main(["generate", str(project)])
+
+            self.assertEqual(status, 0)
+            self.assertNotIn("CONFLICT", output.getvalue())
+
     def test_verify_missing_manifest_returns_one_without_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = io.StringIO()

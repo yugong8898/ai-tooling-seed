@@ -24,6 +24,7 @@ class Operation:
     action: str
     content: bytes | None
     reason: str
+    is_link: bool = False
 
     def __post_init__(self) -> None:
         if self.path.is_absolute() or ".." in self.path.parts:
@@ -88,19 +89,40 @@ def _write_atomic(path: Path, content: bytes) -> None:
         raise
 
 
-def _safe_destination(root: Path, relative: Path) -> Path:
-    """Return a destination only when no nested symlink can escape ``root``."""
+def _safe_destination(root: Path, relative: Path, *, allow_final_symlink: bool = False) -> Path:
+    """Return a destination only when no nested symlink can escape ``root``.
+
+    LINK 操作的终点本身就是要创建/替换的软链，允许末段是软链；其余各段仍不得借软链越界。
+    """
     destination = root / relative
     current = root
-    for part in relative.parts:
+    parts = relative.parts
+    for index, part in enumerate(parts):
         current = current / part
-        if current.is_symlink():
+        is_final = index == len(parts) - 1
+        if current.is_symlink() and not (allow_final_symlink and is_final):
             raise MergeConflict(f"拒绝通过符号链接写入目标目录外：{relative}")
     try:
         destination.resolve(strict=False).relative_to(root)
     except ValueError as error:
         raise MergeConflict(f"操作路径越界：{relative}") from error
     return destination
+
+
+def _link_target_within_root(root: Path, destination: Path, target: str) -> None:
+    resolved = (destination.parent / target).resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise MergeConflict(f"软链目标越界：{destination.relative_to(root)} -> {target}") from error
+
+
+def _backup_existing(root: Path, source: Path, backup_destination: Path) -> None:
+    backup_destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir() and not source.is_symlink():
+        shutil.copytree(source, backup_destination)
+    else:
+        shutil.copy2(source, backup_destination)
 
 
 def apply_operations(
@@ -111,34 +133,63 @@ def apply_operations(
     now: datetime | None = None,
 ) -> ApplyResult:
     root = target.resolve()
-    changed_operations = [item for item in operations if item.action in {"CREATE", "UPDATE", "MERGE"}]
+    file_operations = [item for item in operations if not item.is_link]
+    link_operations = [item for item in operations if item.is_link]
+    changed_files = [item for item in file_operations if item.action in {"CREATE", "UPDATE", "MERGE"}]
+    changed_links = [item for item in link_operations if item.action in {"CREATE", "UPDATE"}]
+    changed_operations = changed_files + changed_links
     conflicts = sum(item.action == "CONFLICT" for item in operations)
     backup_root: Path | None = None
 
-    destinations = {item.path: _safe_destination(root, item.path) for item in operations}
+    destinations = {item.path: _safe_destination(root, item.path) for item in file_operations}
+    link_destinations = {
+        item.path: _safe_destination(root, item.path, allow_final_symlink=True) for item in link_operations
+    }
     if changed_operations:
         _safe_destination(root, Path(".ai-tooling/backups"))
 
     if not dry_run and changed_operations:
-        existing = [item for item in changed_operations if destinations[item.path].is_file()]
-        if existing:
+        existing_files = [item for item in changed_files if destinations[item.path].is_file()]
+        existing_links = [
+            item
+            for item in changed_links
+            if link_destinations[item.path].is_symlink() or link_destinations[item.path].exists()
+        ]
+        if existing_files or existing_links:
             timestamp = _timestamp(now)
             backup_relative = Path(".ai-tooling") / "backups" / timestamp
             backup_root = root / backup_relative
             if backup_root.exists() or backup_root.is_symlink():
                 raise MergeConflict(f"备份目录已存在，拒绝复用：{backup_relative}")
-            backup_destinations = {
-                item.path: _safe_destination(root, backup_relative / item.path) for item in existing
-            }
-            for item in existing:
-                source = destinations[item.path]
-                destination = backup_destinations[item.path]
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
-        for item in changed_operations:
+            for item in existing_files:
+                destination = _safe_destination(root, backup_relative / item.path)
+                _backup_existing(root, destinations[item.path], destination)
+            for item in existing_links:
+                destination = _safe_destination(root, backup_relative / item.path)
+                _backup_existing(root, link_destinations[item.path], destination)
+
+        for item in changed_files:
             if item.content is None:
                 raise ValueError(f"{item.action} 操作缺少内容：{item.path}")
             _write_atomic(destinations[item.path], item.content)
+
+        for item in changed_links:
+            if item.content is None:
+                raise ValueError(f"{item.action} 操作缺少软链目标：{item.path}")
+            destination = link_destinations[item.path]
+            link_target = item.content.decode("utf-8")
+            _link_target_within_root(root, destination, link_target)
+            if destination.is_symlink():
+                if os.readlink(destination) == link_target:
+                    continue
+                destination.unlink()
+            elif destination.exists():
+                if destination.is_dir():
+                    shutil.rmtree(destination)
+                else:
+                    destination.unlink()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.symlink_to(link_target, target_is_directory=(destination.parent / link_target).is_dir())
 
     return ApplyResult(
         changed=len(changed_operations),

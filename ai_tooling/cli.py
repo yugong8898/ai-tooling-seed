@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -10,13 +11,22 @@ from typing import Sequence
 
 from ai_tooling.detect import detect_project
 from ai_tooling.merge import MergeConflict, Operation, apply_operations, merge_json_defaults, merge_managed_markdown
-from ai_tooling.render import GENERATED_MARKER, Manifest, load_manifest, render_generated_files, render_tokens
+from ai_tooling.render import (
+    GENERATED_MARKER,
+    GENERATED_TOOLS,
+    GeneratedPlan,
+    Manifest,
+    is_generated_noise,
+    load_manifest,
+    render_generated_plan,
+    render_tokens,
+)
 from ai_tooling.verify import verify_project
 
 
 SEED_ROOT = Path(__file__).resolve().parents[1]
 CANONICAL_DIRECTORIES = ("rules", "prompts", "skills", "snippets", "context")
-GENERATED_DIRECTORIES = (Path(".codebuddy"), Path(".qoder"), Path(".md/prompts"))
+GENERATED_DIRECTORIES = tuple(Path(tool) for tool in GENERATED_TOOLS)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -72,7 +82,12 @@ def _init_operations(target: Path, profile: str, project_name: str | None) -> li
 
     managed_documents = {
         "README.md": f"## AI 工具配置\n\n本项目使用 `.cursor/` 作为唯一配置源。项目：`{name}`；profile：`{profile}`。",
-        "AGENTS.md": "## AI 工具协作入口\n\n开始工作前读取 `.cursor/ai-tooling.json` 与 `.cursor/rules/`；生成目录不得直接编辑。",
+        "AGENTS.md": (
+            "## AI 工具协作入口\n\n"
+            "开始工作前读取 `.cursor/ai-tooling.json`，再按 `.cursor/rules/README.md` 索引加载适用规则。"
+            "Codex 等只读 AGENTS.md 的入口同样走该索引。"
+            "`.codebuddy/`、`.qoder/`、`.trae/` 为生成物，不得直接编辑。"
+        ),
     }
     for relative, generated in managed_documents.items():
         path = target / relative
@@ -134,9 +149,48 @@ def _print_operations(operations: Sequence[Operation]) -> None:
         print(f"{operation.action:<9} {operation.path}  {operation.reason}")
 
 
-def _operations_for_generated(target: Path, generated: dict[Path, bytes]) -> list[Operation]:
+def _is_redundant_copy(path: Path, anchor: Path) -> bool:
+    """旧实体副本与锚点逐字节一致时才允许迁移为软链；含任何自有内容则保留并冲突。"""
+    if not path.is_dir() or path.is_symlink() or not anchor.is_dir():
+        return False
+
+    def files_under(directory: Path) -> dict[Path, Path]:
+        return {
+            item.relative_to(directory): item
+            for item in directory.rglob("*")
+            if item.is_file() and not is_generated_noise(item.relative_to(directory))
+        }
+
+    copy_files = files_under(path)
+    anchor_files = files_under(anchor)
+    if set(copy_files) != set(anchor_files):
+        return False
+    return all(copy_files[relative].read_bytes() == anchor_files[relative].read_bytes() for relative in copy_files)
+
+
+def _link_operations(target: Path, plan: GeneratedPlan) -> list[Operation]:
     operations: list[Operation] = []
-    for relative, content in generated.items():
+    for relative, link_target in plan.links.items():
+        path = target / relative
+        content = link_target.encode("utf-8")
+        if path.is_symlink():
+            if os.readlink(path) == link_target:
+                action, reason = "UNCHANGED", "软链未变化"
+            else:
+                action, reason = "UPDATE", "刷新软链指向"
+        elif not path.exists():
+            action, reason = "CREATE", "从 .cursor 生成软链"
+        elif _is_redundant_copy(path, path.parent / link_target):
+            action, reason = "UPDATE", "迁移重复副本为软链"
+        else:
+            action, reason, content = "CONFLICT", "同名目录不是 ai-tooling 生成物", None
+        operations.append(Operation(relative, action, content, reason, is_link=True))
+    return operations
+
+
+def _operations_for_generated(target: Path, plan: GeneratedPlan) -> list[Operation]:
+    operations: list[Operation] = []
+    for relative, content in plan.files.items():
         path = target / relative
         if not path.exists():
             action = "CREATE"
@@ -154,12 +208,23 @@ def _operations_for_generated(target: Path, generated: dict[Path, bytes]) -> lis
             content = None
             reason = "同名文件不是 ai-tooling 生成物"
         operations.append(Operation(relative, action, content, reason))
-    expected = set(generated)
+    operations.extend(_link_operations(target, plan))
+
+    expected = set(plan.files) | set(plan.links)
+    link_prefixes = [relative.parts for relative in plan.links]
     extras: set[Path] = set()
     for relative_root in GENERATED_DIRECTORIES:
         directory = target / relative_root
         if directory.is_dir():
-            extras.update(path.relative_to(target) for path in directory.rglob("*") if path.is_file())
+            for path in directory.rglob("*"):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(target)
+                if is_generated_noise(relative):
+                    continue
+                if any(relative.parts[: len(prefix)] == prefix for prefix in link_prefixes):
+                    continue
+                extras.add(relative)
     for relative in sorted(extras - expected, key=Path.as_posix):
         operations.append(Operation(relative, "CONFLICT", None, "生成目录包含非预期文件"))
     return operations
@@ -167,7 +232,7 @@ def _operations_for_generated(target: Path, generated: dict[Path, bytes]) -> lis
 
 def _generation_operations(target: Path) -> list[Operation]:
     manifest = load_manifest(target)
-    return _operations_for_generated(target, render_generated_files(target, target, manifest))
+    return _operations_for_generated(target, render_generated_plan(target, target, manifest))
 
 
 def _copy_cursor_for_planning(target: Path, staging: Path) -> None:
@@ -190,8 +255,8 @@ def _plan_init(target: Path, profile: str, project_name: str | None) -> list[Ope
         manifest = load_manifest(staging)
         source_operations = _canonical_source_operations(target, manifest)
         apply_operations(staging, source_operations, dry_run=False)
-        generated = render_generated_files(staging, target, manifest)
-        generation_operations = _operations_for_generated(target, generated)
+        plan = render_generated_plan(staging, target, manifest)
+        generation_operations = _operations_for_generated(target, plan)
     return base_operations + source_operations + generation_operations
 
 
